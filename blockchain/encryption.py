@@ -19,8 +19,9 @@ import os
 import json
 import base64
 import hashlib
-import hmac
+import re
 from typing import Optional
+from urllib.parse import quote, urlsplit
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -38,8 +39,8 @@ SCRYPT_R = int(os.environ.get("BLOCKVAULT_SCRYPT_R", "8"))
 SCRYPT_P = int(os.environ.get("BLOCKVAULT_SCRYPT_P", "1"))
 
 # Vault transit configuration
-VAULT_ADDR = os.environ.get("VAULT_ADDR", os.environ.get("VAULT_ADDR"))
-VAULT_TOKEN = os.environ.get("VAULT_TOKEN", os.environ.get("VAULT_TOKEN"))
+VAULT_ADDR = os.environ.get("VAULT_ADDR")
+VAULT_TOKEN = os.environ.get("VAULT_TOKEN")
 VAULT_TRANSIT_KEY = os.environ.get("VAULT_TRANSIT_KEY", "blockvault-kek")
 
 
@@ -47,43 +48,141 @@ class EncryptionError(Exception):
     pass
 
 
+# --- Vault transit URL safety -------------------------------------------------
+#
+# VAULT_ADDR is operator-configured, so the SSRF risk here is not the host:
+# it is path injection through key_name. On decrypt, key_name comes from the
+# blob header's "kek" field, which an attacker who can supply a blob controls.
+# Interpolating it into the URL unchecked would let values such as
+# "../../sys/..." or "%2e%2e%2f..." retarget the authenticated POST (which
+# carries X-Vault-Token) at other Vault API paths. Both encrypt and decrypt
+# therefore validate the key name against a strict allowlist and build the
+# URL from validated, quoted components only. There is deliberately no
+# domain allowlist: a local Vault (127.0.0.1, localhost, a LAN hostname)
+# is the normal deployment for this project and must keep working.
+
+# Vault transit key names: letters, digits, '.', '_' and '-', starting with
+# a letter or digit. This excludes '/', '\\', '%', '?', '#', whitespace and
+# control characters by construction.
+_KEY_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+
+_VAULT_OPERATIONS = frozenset({"encrypt", "decrypt"})
+
+
+def _validate_key_name(key_name: object) -> str:
+    """Return key_name if it is a safe transit key name, else raise."""
+    if not isinstance(key_name, str) or not _KEY_NAME_RE.match(key_name):
+        raise EncryptionError(f"Invalid Vault transit key name: {key_name!r}")
+    if ".." in key_name:
+        raise EncryptionError(f"Invalid Vault transit key name: {key_name!r}")
+    return key_name
+
+
+def _validate_vault_addr(addr: object) -> str:
+    """Validate VAULT_ADDR and return a normalised base URL (no trailing /).
+
+    Accepts http/https URLs for any host the operator chooses, including
+    localhost, loopback and LAN addresses, optionally behind a path prefix
+    (reverse proxy). Rejects embedded credentials, query strings, fragments,
+    percent-encoding, backslashes, whitespace/control characters and '..'
+    path segments, any of which could smuggle a different request target.
+    """
+    if not isinstance(addr, str) or not addr:
+        raise EncryptionError("VAULT_ADDR is not set")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in addr) or "\\" in addr:
+        raise EncryptionError(f"Invalid VAULT_ADDR: {addr!r}")
+    parts = urlsplit(addr)
+    if parts.scheme not in ("http", "https"):
+        raise EncryptionError(f"VAULT_ADDR must use http or https: {addr!r}")
+    if parts.username or parts.password:
+        raise EncryptionError("VAULT_ADDR must not contain credentials")
+    if parts.query or parts.fragment:
+        raise EncryptionError("VAULT_ADDR must not contain a query or fragment")
+    if "%" in parts.netloc or "%" in parts.path:
+        raise EncryptionError(f"VAULT_ADDR must not be percent-encoded: {addr!r}")
+    try:
+        hostname = parts.hostname
+        _ = parts.port  # raises ValueError for an out-of-range/invalid port
+    except ValueError:
+        raise EncryptionError(f"Invalid VAULT_ADDR: {addr!r}")
+    if not hostname:
+        raise EncryptionError(f"VAULT_ADDR has no host: {addr!r}")
+    path = parts.path.rstrip("/")
+    if path and any(seg in ("", ".", "..") for seg in path.split("/")[1:]):
+        raise EncryptionError(f"Invalid VAULT_ADDR path: {addr!r}")
+    return f"{parts.scheme}://{parts.netloc}{path}"
+
+
+def _vault_transit_url(operation: str, key_name: str) -> str:
+    """Build the transit URL for a fixed operation and a validated key."""
+    if operation not in _VAULT_OPERATIONS:
+        raise EncryptionError(f"Invalid Vault transit operation: {operation!r}")
+    base = _validate_vault_addr(VAULT_ADDR)
+    key = quote(_validate_key_name(key_name), safe="")
+    return f"{base}/v1/transit/{operation}/{key}"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: the token-bearing POST must go only to VAULT_ADDR."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _vault_post(url: str, payload: bytes) -> Optional[dict]:
+    req = urllib.request.Request(url, data=payload, method="POST")
+    req.add_header("X-Vault-Token", VAULT_TOKEN)
+    req.add_header("Content-Type", "application/json")
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    try:
+        with opener.open(req, timeout=10) as resp:
+            data = json.load(resp)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _vault_transit_encrypt(plaintext_bytes: bytes, key_name: str) -> Optional[str]:
-    """Encrypt plaintext (bytes) using Vault transit; returns ciphertext string on success."""
+    """Encrypt plaintext (bytes) using Vault transit; returns ciphertext string on success.
+
+    Returns None when Vault is not configured or the request fails (caller
+    falls back to local wrapping). Raises EncryptionError for an invalid
+    key name or VAULT_ADDR: silently downgrading to local wrapping on a
+    misconfiguration would hide the problem, so that case is loud.
+    """
     if not VAULT_ADDR or not VAULT_TOKEN:
         return None
-    url = VAULT_ADDR.rstrip('/') + f"/v1/transit/encrypt/{key_name}"
+    url = _vault_transit_url("encrypt", key_name)
     payload = json.dumps({
         "plaintext": base64.b64encode(plaintext_bytes).decode('ascii')
     }).encode('utf-8')
-    req = urllib.request.Request(url, data=payload, method='POST')
-    req.add_header('X-Vault-Token', VAULT_TOKEN)
-    req.add_header('Content-Type', 'application/json')
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.load(resp)
-            # response: { data: { ciphertext: "..." } }
-            return data.get('data', {}).get('ciphertext')
-    except Exception:
+    data = _vault_post(url, payload)
+    if data is None:
         return None
+    # response: { data: { ciphertext: "..." } }
+    ciphertext = data.get('data', {}).get('ciphertext') \
+        if isinstance(data.get('data'), dict) else None
+    return ciphertext if isinstance(ciphertext, str) and ciphertext else None
 
 
 def _vault_transit_decrypt(ciphertext: str, key_name: str) -> Optional[bytes]:
+    """Decrypt via Vault transit. key_name may be attacker-controlled (blob
+    header), so it is validated before any request is made."""
     if not VAULT_ADDR or not VAULT_TOKEN:
         return None
-    url = VAULT_ADDR.rstrip('/') + f"/v1/transit/decrypt/{key_name}"
+    url = _vault_transit_url("decrypt", key_name)
     payload = json.dumps({
         "ciphertext": ciphertext
     }).encode('utf-8')
-    req = urllib.request.Request(url, data=payload, method='POST')
-    req.add_header('X-Vault-Token', VAULT_TOKEN)
-    req.add_header('Content-Type', 'application/json')
+    data = _vault_post(url, payload)
+    if data is None:
+        return None
+    b64 = data.get('data', {}).get('plaintext') \
+        if isinstance(data.get('data'), dict) else None
+    if not isinstance(b64, str) or not b64:
+        return None
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.load(resp)
-            b64 = data.get('data', {}).get('plaintext')
-            if not b64:
-                return None
-            return base64.b64decode(b64)
+        return base64.b64decode(b64, validate=True)
     except Exception:
         return None
 
